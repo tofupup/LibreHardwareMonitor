@@ -13,12 +13,24 @@ internal sealed class KrakenV3 : Hardware
     private static readonly byte[] _setPumpTarget = new byte[64];
     private static readonly byte[] _statusRequest = [0x74, 0x01];
 
+    // Timeouts for reading input reports, in milliseconds.
+    private const int StatusTimeoutMs = 5000; // waiting for the reply to our own status request
+    private const int DrainTimeoutMs = 10;    // only taking reports that are already queued
+    private const int MaxReportsPerUpdate = 1024;
+
+    // LOCAL WORKAROUND (not for upstream): while another program is polling the cooler, don't send status
+    // requests of our own. Programs with the old read logic never drain their queue, so each extra reply we
+    // cause would add to their lag. If no other program's replies arrive for this long, we poll again.
+    private static readonly TimeSpan ExternalPollerTimeout = TimeSpan.FromSeconds(3);
+
     private readonly Sensor _fan;
     private readonly bool _fanControl;
     private readonly Sensor _fanRpm;
     private readonly Sensor _pump;
     private readonly Sensor _pumpRpm;
     private readonly byte[] _rawData = new byte[64];
+    private readonly byte[] _readBuffer = new byte[64];
+    private DateTime _lastExternalStatus = DateTime.MinValue;
     private readonly HidStream _stream;
     private readonly string _supportedFirmware;
     private readonly Sensor _temperature;
@@ -203,14 +215,89 @@ internal sealed class KrakenV3 : Hardware
     {
         try
         {
-            _stream.Write(_statusRequest);
-
-            do
+            // Anything already queued was requested by another program (our own reply was read last time).
+            if (ReadNewestStatus(DrainTimeoutMs))
             {
-                _stream.Read(_rawData);
+                // Use its replies, and stay quiet so we don't add to its queue.
+                _lastExternalStatus = DateTime.UtcNow;
             }
-            while (_rawData[0] != 0x75 || _rawData[1] != 0x1);
+            else if (DateTime.UtcNow - _lastExternalStatus < ExternalPollerTimeout)
+            {
+                // The other program's next reply hasn't arrived yet; keep the previous values.
+                return;
+            }
+            else
+            {
+                // Nobody else is polling: ask for a status report ourselves.
+                _stream.Write(_statusRequest);
 
+                if (!ReadNewestStatus(StatusTimeoutMs))
+                    return;
+            }
+
+            ApplyStatus();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Could be unplugged, or the app is stopping...
+        }
+        catch (TimeoutException)
+        {
+            // No reply this time; keep the previous values.
+        }
+    }
+
+    /// <summary>
+    /// Reads the queued input reports and copies the newest status report (0x75 0x01) into <see cref="_rawData" />.
+    /// </summary>
+    /// <remarks>
+    /// Windows gives every open handle to a HID device its own input-report queue, and copies each report the
+    /// device sends into all of them. When another program polls the same cooler (for example Fan Control, which
+    /// embeds this library), the replies to its requests also land in our queue. Reading only the first queued
+    /// report then returns older and older data: the queue grows by one report per update, and the readings
+    /// fall minutes behind. Draining the queue and keeping the newest report keeps the readings current.
+    /// </remarks>
+    /// <param name="waitMs">How long to wait for the first status report.</param>
+    /// <returns><c>true</c> if a status report was found.</returns>
+    private bool ReadNewestStatus(int waitMs)
+    {
+        bool found = false;
+        int originalTimeout = _stream.ReadTimeout;
+
+        try
+        {
+            _stream.ReadTimeout = waitMs;
+
+            for (int i = 0; i < MaxReportsPerUpdate; i++)
+            {
+                _stream.Read(_readBuffer);
+
+                if (_readBuffer[0] == 0x75 && _readBuffer[1] == 0x01)
+                {
+                    Array.Copy(_readBuffer, _rawData, _rawData.Length);
+                    found = true;
+
+                    // From now on, only take what is already queued.
+                    _stream.ReadTimeout = DrainTimeoutMs;
+                }
+            }
+        }
+        catch (TimeoutException)
+        {
+            // The queue is empty.
+        }
+        finally
+        {
+            _stream.ReadTimeout = originalTimeout;
+        }
+
+        return found;
+    }
+
+    private void ApplyStatus()
+    {
+        try
+        {
             _temperature.Value = _rawData[15] + (_rawData[16] / 10.0f);
             _pumpRpm.Value = (_rawData[18] << 8) | _rawData[17];
 
