@@ -1,0 +1,30 @@
+# Builds LibreHardwareMonitor (the same kind of program as LibreHardwareMonitor.zip) from the
+# kraken-fix branch of your fork, and attaches it to the run as a downloadable artifact.
+# Put this file at .github/workflows/build-kraken-fix.yml on the kraken-fix branch.
+name: build kraken-fix
+
+on:
+  push:
+    branches: [kraken-fix]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        run: dotnet restore LibreHardwareMonitor\LibreHardwareMonitor.csproj
+
+      - name: Build
+        run: dotnet build LibreHardwareMonitor\LibreHardwareMonitor.csproj -c Release --no-restore -p:Platform=x64 -f net472
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibreHardwareMonitor-kraken-fix
+          path: bin/Release/net472
